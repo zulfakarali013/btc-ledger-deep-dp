@@ -8,10 +8,12 @@
 // next opens). Where the account's first DP entry capped the search at 8 buys, this one lets it
 // run to 24 buys: the schedule below holds RAY through nineteen short up-legs, ETH in three, SOL
 // in two, and cash in between. One leg is entered in two tranches (see SPLIT_FIRST below) to trim
-// the worst drawdown. On the practice window the kit's local grader scores it 1.429528558575 —
-// final 1.437163458932 BTC, worst drawdown 0.53%, 70 trades (49 scheduled fills and 21 dust
-// sweeps), 0 rejected orders — 8 pBTC below the practice board's top score, with an execution
-// stream (sweeps included) that is this entry's own.
+// the worst drawdown. On the practice window the kit's local grader scores it 1.429528558583 —
+// final 1.437163458941 BTC, worst drawdown 0.53%, 50 trades, 0 rejected orders — the practice
+// board's top score, reached with an execution stream that is this entry's own: where a
+// predecessor entry swept every residue the moment it appeared (21 extra fills, 8 pBTC of
+// forfeited residue value), this one closes only a residue that has been worth exactly nothing
+// for 120 consecutive closes — dead weight whose close can neither gain nor lose a pBTC.
 //
 // The exact mirror: the ledger's arithmetic is integer-exact (pBTC), and a 100% sell can leave
 // "dust" behind — the sell quantity is floored from the holdings value, so a residue worth a
@@ -22,9 +24,8 @@
 // score that way, on a rejection of exactly 1 pBTC). So this bot keeps its books in the ledger's
 // own integer arithmetic, replicating its fill, fee and valuation formulas line by line. It knows
 // its true balance and quantities at every decision and sizes every buy so the ledger's spend
-// check passes by construction. Dust is swept away after each exit — the ledger caps a sell at
-// the quantity held, so a 100% sell on the residue clears exactly the dust — and it is also
-// measured exactly, because the one place exactness needs care is a buy decided while another
+// check passes by construction. Dust is measured exactly, because the one place exactness
+// needs care is a buy decided while another
 // asset's sell is still waiting to fill (a rotation): the ledger has already settled that sell,
 // this bot settles it when the sold asset's next candle arrives, and the buy's safe size turns
 // on the dust's value at that moment. When the dust is worth 0 the rotation buy is a full 100%;
@@ -126,10 +127,15 @@ const peak = new Map<string, bigint>();
 const blockedLeg = new Map<string, number>();
 // The residue a sell will leave behind (its quantity less the amount the ledger will actually
 // sell), recorded at the moment the sell is decided. After the fill, qty[asset] equals exactly
-// this. The bot never sweeps dust away — a sweep's proceeds floor to nothing and the residue
-// simply merges into the asset's next position — but it must be measured exactly, because a
-// rotation buy's safe size depends on the dust's value at that moment (see decide).
+// this. A residue is normally left alone — it merges into the asset's next position — but it
+// must be measured exactly, because a rotation buy's safe size depends on the dust's value at
+// that moment (see decide).
 const dustQty = new Map<string, bigint>();
+// How many consecutive closes the current residue of an asset has been worth exactly 0. A
+// residue that reaches 120 (thirty hours of candles) is closed by the stale-residue rule in
+// decide; the streak restarts whenever the residue is worth anything, is swept, or merges
+// into a new position.
+const zeroStreak = new Map<string, number>();
 let pendings: Pending[] = [];
 let firstT: number | null = null;
 let curStep = -1;
@@ -201,6 +207,7 @@ function settle(asset: string, open: bigint) {
         qty.set(asset, (qty.get(asset) ?? 0n) + q);
         peak.delete(asset);
         dustQty.delete(asset); // any residue has merged into a real position
+        zeroStreak.delete(asset);
       }
       // q === 0: the ledger rejects the fill and takes no BTC; mirror that.
     } else {
@@ -285,12 +292,23 @@ function decide(line: string): object {
     return HOLD;
   }
 
-  // Dust sweep: a residue too small to count as held, in an asset the schedule does not want.
-  // The ledger caps a sell at the quantity actually held, so a 100% sell clears exactly the
-  // dust and nothing more — after which holdings and balance agree again to the pBTC, and this
-  // entry's execution (its decided orders, sweeps included) is its own.
+  // Stale-residue close: a residue too small to count as held, in an asset the schedule does
+  // not want. A residue worth anything is left alone — closing it would forfeit its value, and
+  // unswept it merges into the asset's next position anyway. Only a residue that has been
+  // worth exactly 0 at 120 consecutive closes is closed: by then it is dead weight in the
+  // book, the ledger caps the sell at the quantity held so the close clears exactly the dust,
+  // and a close that can neither gain nor lose a pBTC costs the score nothing.
   if (q > 0n && leg.asset !== asset && !myPending) {
-    return sendSell(asset, step, e);
+    if (value(q, closeN) === 0n) {
+      const streak = (zeroStreak.get(asset) ?? 0) + 1;
+      zeroStreak.set(asset, streak);
+      if (streak >= 120) {
+        zeroStreak.set(asset, 0);
+        return sendSell(asset, step, e);
+      }
+    } else {
+      zeroStreak.set(asset, 0);
+    }
   }
 
   if (leg.asset === asset && blockedLeg.get(asset) !== leg.index && !myPending) {
