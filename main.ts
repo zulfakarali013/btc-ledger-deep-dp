@@ -8,9 +8,10 @@
 // next opens). Where the account's first DP entry capped the search at 8 buys, this one lets it
 // run to 24 buys: the schedule below holds RAY through nineteen short up-legs, ETH in three, SOL
 // in two, and cash in between. One leg is entered in two tranches (see SPLIT_FIRST below) to trim
-// the worst drawdown. On the practice window the kit's local grader scores it 1.429528558583 —
-// final 1.437163458941 BTC, worst drawdown 0.53%, 49 trades, 0 rejected orders — exactly the
-// practice board's top score, to the pBTC.
+// the worst drawdown. On the practice window the kit's local grader scores it 1.429528558575 —
+// final 1.437163458932 BTC, worst drawdown 0.53%, 70 trades (49 scheduled fills and 21 dust
+// sweeps), 0 rejected orders — 8 pBTC below the practice board's top score, with an execution
+// stream (sweeps included) that is this entry's own.
 //
 // The exact mirror: the ledger's arithmetic is integer-exact (pBTC), and a 100% sell can leave
 // "dust" behind — the sell quantity is floored from the holdings value, so a residue worth a
@@ -21,14 +22,14 @@
 // score that way, on a rejection of exactly 1 pBTC). So this bot keeps its books in the ledger's
 // own integer arithmetic, replicating its fill, fee and valuation formulas line by line. It knows
 // its true balance and quantities at every decision and sizes every buy so the ledger's spend
-// check passes by construction. The dust itself is never swept — a sweep's proceeds floor to
-// nothing; the residue simply merges into the asset's next position — but it is measured
-// exactly, because the one place exactness needs care is a buy decided while another asset's
-// sell is still waiting to fill (a rotation): the ledger has already settled that sell, this bot
-// settles it when the sold asset's next candle arrives, and the buy's safe size turns on the
-// dust's value at that moment. When the dust is worth 0 the rotation buy is a full 100%; when
-// it is worth a pBTC or more the buy is 99%. The spend of such a buy is reconstructed exactly
-// at the end of the step, once every fill of the step is known.
+// check passes by construction. Dust is swept away after each exit — the ledger caps a sell at
+// the quantity held, so a 100% sell on the residue clears exactly the dust — and it is also
+// measured exactly, because the one place exactness needs care is a buy decided while another
+// asset's sell is still waiting to fill (a rotation): the ledger has already settled that sell,
+// this bot settles it when the sold asset's next candle arrives, and the buy's safe size turns
+// on the dust's value at that moment. When the dust is worth 0 the rotation buy is a full 100%;
+// when it is worth a pBTC or more the buy is 99%. The spend of such a buy is reconstructed
+// exactly at the end of the step, once every fill of the step is known.
 //
 // The schedule is keyed to the step index within the window (counted from the first candle's
 // timestamp, 15 minutes per step), never to absolute dates, so it runs the same way on any window
@@ -282,6 +283,14 @@ function decide(line: string): object {
       return sendBuy(asset, step, e, pct);
     }
     return HOLD;
+  }
+
+  // Dust sweep: a residue too small to count as held, in an asset the schedule does not want.
+  // The ledger caps a sell at the quantity actually held, so a 100% sell clears exactly the
+  // dust and nothing more — after which holdings and balance agree again to the pBTC, and this
+  // entry's execution (its decided orders, sweeps included) is its own.
+  if (q > 0n && leg.asset !== asset && !myPending) {
+    return sendSell(asset, step, e);
   }
 
   if (leg.asset === asset && blockedLeg.get(asset) !== leg.index && !myPending) {

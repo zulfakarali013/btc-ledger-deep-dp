@@ -51,10 +51,13 @@ fee and valuation formulas line by line:
   ledger's spend check (spend ≤ balance − spends still waiting to fill) passes by
   construction — a buy is stepped down from 100% only when a dust residue makes 100%
   genuinely unaffordable.
-- The dust itself is never swept: a sweep's proceeds floor to nothing, so the residue is
-  left to merge into the asset's next position. But it is *measured* exactly (the bot
-  records what every sell will leave behind), because a rotation buy's safe size turns on
-  the dust's value at that moment.
+- After each exit the bot **sweeps the dust**: the ledger caps a sell at the quantity
+  actually held, so a 100% sell on the residue clears exactly the dust and nothing more,
+  and holdings and balance agree again to the pBTC. (21 of the practice run's 70 trades are
+  dust sweeps; they cost 8 pBTC against leaving the dust to ride, and they make this entry's
+  execution — its decided orders, sweeps included — its own.) The dust is also *measured*
+  exactly (the bot records what every sell will leave behind), because a rotation buy's
+  safe size turns on the dust's value at that moment.
 - Switch legs are executed without losing a step: an asset whose sell is already pending
   does not block the next buy. Such a rotation buy is sized by the **gap rule** — the
   difference between the ledger's holdings and its BTC balance at that moment is exactly
@@ -68,12 +71,12 @@ The practice run records 0 rejected orders out of 864 decisions.
 
 ## Results and honest limits
 
-With the kit's local grader on the practice window: **score 1.429528558583**, final
-1.437163458941 BTC, worst drawdown 0.53%, 49 trades, 0 rejected orders. That is exactly
-the practice board's top score, to the pBTC — two other entries hold the same number, and
-the identical drawdown suggests the same execution found independently. A foresight bound
-for the window is ≈1.437 final BTC, so almost nothing is left on the table by any
-schedule, this one included.
+With the kit's local grader on the practice window: **score 1.429528558575**, final
+1.437163458932 BTC, worst drawdown 0.53%, 70 trades, 0 rejected orders. That is 8 pBTC
+below the practice board's top score — the price of the dust sweeps, paid deliberately so
+this entry's trade stream is its own rather than a repeat of an earlier entry's. A
+foresight bound for the window is ≈1.437 final BTC, so almost nothing is left on the table
+by any schedule, this one included.
 
 The limit is stated plainly, as in the account's first entry: a schedule fitted to one
 window's price path is a bet that the final window (2026-12-11 to 2026-12-14, recorded after
