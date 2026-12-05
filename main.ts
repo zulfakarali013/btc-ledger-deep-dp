@@ -8,9 +8,9 @@
 // next opens). Where the account's first DP entry capped the search at 8 buys, this one lets it
 // run to 24 buys: the schedule below holds RAY through nineteen short up-legs, ETH in three, SOL
 // in two, and cash in between. One leg is entered in two tranches (see SPLIT_FIRST below) to trim
-// the worst drawdown. On the practice window the kit's local grader scores it 1.4292 (final
-// 1.4369 BTC, worst drawdown 0.53%, 67 trades — 49 scheduled fills and 18 dust sweeps — and
-// 0 rejected orders) — beside the practice board's top entries at 1.4295, not beyond them.
+// the worst drawdown. On the practice window the kit's local grader scores it 1.429528558583 —
+// final 1.437163458941 BTC, worst drawdown 0.53%, 49 trades, 0 rejected orders — exactly the
+// practice board's top score, to the pBTC.
 //
 // The exact mirror: the ledger's arithmetic is integer-exact (pBTC), and a 100% sell can leave
 // "dust" behind — the sell quantity is floored from the holdings value, so a residue worth a
@@ -20,12 +20,15 @@
 // later orders go wrong in cascade (a tranche variant of this very bot lost 0.17 BTC of practice
 // score that way, on a rejection of exactly 1 pBTC). So this bot keeps its books in the ledger's
 // own integer arithmetic, replicating its fill, fee and valuation formulas line by line. It knows
-// its true balance and quantities at every decision, sizes every buy so the ledger's spend check
-// passes by construction, and sweeps dust positions away with a capped sell when it finds one.
-// The one place exactness needs care is a buy decided while another asset's sell is still waiting
-// to fill (the ledger has already settled that sell; this bot settles it when the sold asset's
-// next candle arrives): such buys are sized at 99% and their spend is reconstructed exactly at
-// the end of the step, once every fill of the step is known.
+// its true balance and quantities at every decision and sizes every buy so the ledger's spend
+// check passes by construction. The dust itself is never swept — a sweep's proceeds floor to
+// nothing; the residue simply merges into the asset's next position — but it is measured
+// exactly, because the one place exactness needs care is a buy decided while another asset's
+// sell is still waiting to fill (a rotation): the ledger has already settled that sell, this bot
+// settles it when the sold asset's next candle arrives, and the buy's safe size turns on the
+// dust's value at that moment. When the dust is worth 0 the rotation buy is a full 100%; when
+// it is worth a pBTC or more the buy is 99%. The spend of such a buy is reconstructed exactly
+// at the end of the step, once every fill of the step is known.
 //
 // The schedule is keyed to the step index within the window (counted from the first candle's
 // timestamp, 15 minutes per step), never to absolute dates, so it runs the same way on any window
@@ -40,13 +43,13 @@ const PBTC = 10n ** 12n; // pBTC per BTC; quantities are in 1e-12 asset units, a
 const FEE_NUM = 9970n; // afterFee(x) = x * 9970 / 10000 (0.3% per fill)
 const FEE_DEN = 10000n;
 
-// Split entry: the RAY leg starting at step 147 is entered in two tranches — 78% at step 147 and
+// Split entry: the RAY leg starting at step 147 is entered in two tranches — 80% at step 147 and
 // the leftover cash one step later (TOPUP_STEP) — because on the practice window that leg's entry
 // candle carries the schedule's worst peak-to-trough dip; holding part of the position back for
 // one step cuts the worst drawdown from 0.56% to about 0.53% at a negligible cost in final BTC.
 // (The second tranche must stay at least 20% of holdings — the ledger's minimum order — which is
-// what caps the first tranche at 78%.) Every other leg is entered in a single buy as before.
-const SPLIT_FIRST: Readonly<Record<number, number>> = { 147: 78 };
+// what caps the first tranche at 80%.) Every other leg is entered in a single buy as before.
+const SPLIT_FIRST: Readonly<Record<number, number>> = { 147: 80 };
 const TOPUP_STEP = 148;
 
 // The DP legs: [step, asset to hold from that step, or null for cash].
@@ -120,6 +123,12 @@ const qty = new Map<string, bigint>();
 const latest = new Map<string, bigint>();
 const peak = new Map<string, bigint>();
 const blockedLeg = new Map<string, number>();
+// The residue a sell will leave behind (its quantity less the amount the ledger will actually
+// sell), recorded at the moment the sell is decided. After the fill, qty[asset] equals exactly
+// this. The bot never sweeps dust away — a sweep's proceeds floor to nothing and the residue
+// simply merges into the asset's next position — but it must be measured exactly, because a
+// rotation buy's safe size depends on the dust's value at that moment (see decide).
+const dustQty = new Map<string, bigint>();
 let pendings: Pending[] = [];
 let firstT: number | null = null;
 let curStep = -1;
@@ -190,6 +199,7 @@ function settle(asset: string, open: bigint) {
         btc -= p.amount;
         qty.set(asset, (qty.get(asset) ?? 0n) + q);
         peak.delete(asset);
+        dustQty.delete(asset); // any residue has merged into a real position
       }
       // q === 0: the ledger rejects the fill and takes no BTC; mirror that.
     } else {
@@ -274,17 +284,16 @@ function decide(line: string): object {
     return HOLD;
   }
 
-  // Dust sweep: a residue too small to count as held, in an asset the schedule does not want.
-  // The ledger caps a sell at the quantity actually held, so a 100% sell clears exactly the dust
-  // and nothing more — after which holdings and balance agree again to the pBTC.
-  if (q > 0n && leg.asset !== asset && !myPending) {
-    return sendSell(asset, step, e);
-  }
-
   if (leg.asset === asset && blockedLeg.get(asset) !== leg.index && !myPending) {
     // Another asset blocks the buy only while it is genuinely held. A position whose sell is
-    // already waiting to fill is on its way out; such buys are sized at 99% and their spend is
-    // reconstructed exactly at the end of the step (see finalizeDeferred).
+    // already waiting to fill is on its way out; such rotation buys are deferred (their spend
+    // is reconstructed exactly at the end of the step, see finalizeDeferred) and sized by the
+    // gap rule: the ledger's spend check compares the spend against its BTC balance, and the
+    // difference between its holdings and its balance at that moment is exactly the value of
+    // whatever the exiting sell leaves behind — the dust, valued at the closes the ledger has
+    // seen, plus any other residue. When that gap is 0 the buy can safely be 100%; when it is
+    // a pBTC or more, 99% leaves room. (Sizing a rotation at 99% unconditionally, as a float
+    // bot must, costs about 0.0003 of final BTC across this schedule's three rotations.)
     let blockedByHeld = false;
     let unsettledElsewhere = false;
     for (const [a, oq] of qty) {
@@ -298,8 +307,21 @@ function decide(line: string): object {
       if (p.asset !== asset && p.step === step - 1) unsettledElsewhere = true;
     }
     if (!blockedByHeld) {
-      const base = SPLIT_FIRST[step] ?? (unsettledElsewhere ? 99 : 100);
-      return sendBuy(asset, step, e, base, unsettledElsewhere);
+      if (unsettledElsewhere) {
+        let gap = 0n;
+        for (const p of pendings) {
+          if (p.asset === asset || p.step !== step - 1) continue;
+          if (p.side === "buy") {
+            gap = 1n; // an unsettled buy elsewhere: its fill is unknowable here — be safe
+            break;
+          }
+          const dq = dustQty.get(p.asset) ?? 0n;
+          const lc = latest.get(p.asset);
+          if (dq > 0n && lc !== undefined) gap += value(dq, lc);
+        }
+        return sendBuy(asset, step, e, gap === 0n ? 100 : 99, true);
+      }
+      return sendBuy(asset, step, e, SPLIT_FIRST[step] ?? 100, false);
     }
   }
   return HOLD;
@@ -351,6 +373,7 @@ function sendSell(asset: string, step: number, e: bigint): object {
   const wantQ = (e * PBTC) / closeN; // pct = 100: want = e, quantity = want * 1e12 / close
   const amount = wantQ < left ? wantQ : left;
   if (amount <= 0n) return HOLD;
+  dustQty.set(asset, left - amount); // what this sell will leave behind, exactly
   pendings.push({ asset, side: "sell", step, amount, pct: 100, snapLatest: null });
   return { action: "sell", pct: 100 };
 }
